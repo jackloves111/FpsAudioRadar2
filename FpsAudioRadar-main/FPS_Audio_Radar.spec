@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_submodules
 
-hiddenimports = ['pyaudiowpatch']
+hiddenimports = ['pyaudiowpatch', 'hrtf_localizer']
 hiddenimports += collect_submodules('pyaudiowpatch')
 
 
@@ -9,7 +9,8 @@ a = Analysis(
     ['fps_audio_radar.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('data/hrtf/mit_kemar_large_pinna_48k.npz', 'data/hrtf'),
+           ('data/hrtf/README.txt', 'data/hrtf')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

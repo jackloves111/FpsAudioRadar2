@@ -29,7 +29,7 @@ echo.
 echo [2/2] Building EXE (may take 1-3 minutes)...
 echo.
 
-pyinstaller --onefile --windowed --noconfirm --name FPS_Audio_Radar --hidden-import=pyaudiowpatch --collect-submodules=pyaudiowpatch fps_audio_radar.py
+pyinstaller --onefile --windowed --noconfirm --name FPS_Audio_Radar --hidden-import=pyaudiowpatch --collect-submodules=pyaudiowpatch --add-data "data;data" --hidden-import=hrtf_localizer fps_audio_radar.py
 
 if errorlevel 1 (
     echo.

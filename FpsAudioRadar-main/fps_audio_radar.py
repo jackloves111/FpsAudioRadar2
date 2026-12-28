@@ -2,15 +2,16 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================
- FPS 听障辅助音频雷达  (FPS Audio Radar for Hearing Impaired)
- 透明背景版 — 只显示雷达线条和光点，无黑色背景
+ FPS 听障辅助音频雷达 2.1 — 声源方位箭头版
 =====================================================================
- 功能：捕获系统输出音频（WASAPI 回环），实时分析声道方向，
-       以透明悬浮雷达显示声音来源方向和类型。
-       支持立体声 / 四声道 / 5.1 / 7.1 环绕，多声道自动 360° 定位。
- 依赖：pip install numpy pyaudiowpatch PyQt5
+ 功能：捕获系统输出音频（WASAPI 回环），实时分析声源方位，
+       在屏幕中央只显示“指向声源方向”的箭头和钟点（1~12点）。
+       不显示雷达圆环，也不再用声音大小表示远近。
+       立体声（游戏 HRTF 双耳渲染）→ 用 MIT KEMAR HRTF 模板做 360° 匹配；
+       4 / 5.1 / 7.1 声道 → 按声道能量做 360° 向量定位。
+ 依赖：pip install -r requirements.txt
  运行：python fps_audio_radar.py
- 操作：左键拖动窗口  |  右键退出  |  滚轮调节整体透明度
+ 操作：托盘菜单切换点击穿透后可拖动窗口 / 滚轮调透明度
 =====================================================================
 """
 
@@ -26,10 +27,12 @@ from collections import deque
 from PyQt5.QtWidgets import (QApplication, QWidget, QSystemTrayIcon,
                              QMenu, QAction, QStyle, QDialog, QFormLayout,
                              QDoubleSpinBox, QPushButton, QVBoxLayout, QLabel,
-                             QComboBox, QHBoxLayout)
+                             QComboBox, QHBoxLayout, QCheckBox)
 from PyQt5.QtCore    import Qt, QTimer, QPointF, QRectF
 from PyQt5.QtGui     import (QPainter, QColor, QPen, QBrush, QFont,
-                             QRadialGradient, QLinearGradient, QIcon)
+                             QPolygonF, QIcon)
+
+from hrtf_localizer import BinauralLocalizer, azimuth_to_clock, wrap_azimuth
 
 # ============================ 点击穿透 (Windows) ============================
 IS_WINDOWS = platform.system() == "Windows"
@@ -55,12 +58,16 @@ def set_click_through(hwnd, enable):
 # ============================ 全局配置 ============================
 SAMPLE_RATE    = 48000
 BLOCK_SIZE     = 2048
-RADAR_DIAMETER = 340
-MARGIN         = 16
-MAX_EVENTS     = 30
-EVENT_LIFETIME = 1.4
+WIN_W          = 372           # 透明覆盖窗口边长
+WIN_H          = WIN_W
+ARROW_RADIUS   = 140.0         # 箭头所在的固定半径（只表示方向，不表示远近）
+EVENT_LIFETIME = 0.5           # 声音停止后箭头最多残留 0.5 秒
+LOCALIZER_UPDATE_FRAMES = 4    # 约每 40ms 重新解算一次（10ms/帧）
+ARROW_ANIM_TAU = 0.08          # 箭头转向平滑的时间常数（秒）
+ARROW_MAX_TURN_SPEED = 480.0   # 最大转动角速度（度/秒），避免大转角一帧跳过去
+ARROW_FADE_IN  = 0.04          # 新箭头出现时的淡入时间（秒）
+RETARGET_MAX_GAP = 0.22        # 超过此间隔没有新方向就视为新的声音
 NOISE_GATE     = 0.008
-DIRECTION_GAIN = 1.0
 SENSITIVITY    = 1.3
 SNR_THRESHOLD  = 1.8
 
@@ -68,26 +75,23 @@ SNR_THRESHOLD  = 1.8
 CONFIG = {
     "sensitivity":      SENSITIVITY,
     "snr_threshold":    SNR_THRESHOLD,
-    "direction_gain":   DIRECTION_GAIN,
     "noise_gate":       NOISE_GATE,
     "event_lifetime":   EVENT_LIFETIME,
-    "shape":            "circle",      # 默认圆形雷达
-    "center_dot_size":  1,
-    "point_size":       1.0,           # 光点大小倍率
+    "arrow_size":       1.0,           # 箭头大小倍率
+    "show_clock_label": True,          # 显示“几点”文字
     "crosshair_style":  "cross",       # cross / dot / off
-    "crosshair_size":   10,            # 准星尺寸（像素，十字线长/圆点半径基准）
+    "crosshair_size":   10,            # 准星尺寸（像素）
     "crosshair_color":  "#FF5252",     # 准星颜色
     "device_index":     None,          # None = 自动选择默认回环
 }
 
 # 低/中/高 一键预设
 PRESETS = {
-    "低": {"sensitivity": 0.8,  "snr_threshold": 2.5, "direction_gain": 1.2, "noise_gate": 0.015},
-    "中": {"sensitivity": 1.3,  "snr_threshold": 1.8, "direction_gain": 1.0, "noise_gate": 0.008},
-    "高": {"sensitivity": 2.0,  "snr_threshold": 1.2, "direction_gain": 1.5, "noise_gate": 0.003},
+    "低": {"sensitivity": 0.8,  "snr_threshold": 2.5, "noise_gate": 0.015},
+    "中": {"sensitivity": 1.3,  "snr_threshold": 1.8, "noise_gate": 0.008},
+    "高": {"sensitivity": 2.0,  "snr_threshold": 1.2, "noise_gate": 0.003},
 }
 
-SHAPE_NAMES = {"circle": "圆形雷达", "semicircle": "半圆形雷达", "hbar": "水平方向条"}
 CROSSHAIR_NAMES = {"cross": "十字准星", "dot": "圆点准星", "off": "关闭准星"}
 CROSSHAIR_COLORS = [
     ("#66BB6A", "绿色"),
@@ -114,10 +118,6 @@ def type_info(key):
         if s["key"] == key:
             return s
     return SOUND_TYPES[-1]
-
-# 窗口尺寸
-WIN_W = RADAR_DIAMETER + MARGIN * 2
-WIN_H = WIN_W
 
 # 7.1 声道角度映射（游戏方位角，度，0°=正前，顺时针为正）
 # 标准布局: FL, FR, C, LFE, SL, SR, BL, BR
@@ -157,10 +157,27 @@ class AudioAnalyzer:
         self.channels    = 2
         self.device_name = ""
         self.is_loopback = False
-        self.smoothed_dir = 0.0       # 方向平滑
-        self.smoothed_angle = 90.0    # 方位角平滑(度)
-        self.dir_smooth_alpha = 0.35  # 平滑系数(越小越稳)
-        self.angle_initialized = False # 方位角是否已初始化(首次直接赋值)
+        self.smoothed_angle = 90.0    # 多声道方位角平滑(数学极坐标,度)
+        self.dir_smooth_alpha = 0.35
+        self.angle_initialized = False
+        self.localizer = None
+        self.localizer_error = ""
+        self._last_log_time = 0.0
+        self._last_log_clock = None
+
+    def _prepare_localizer(self):
+        """双声道模式：加载 HRTF 模板（约 60ms，一次性）。"""
+        self.localizer = None
+        self.localizer_error = ""
+        if self.channels != 2:
+            return
+        try:
+            self.localizer = BinauralLocalizer(self.sample_rate)
+            print(f"[方位] HRTF 双耳 360° 定位已启用 "
+                  f"({self.sample_rate}Hz, {len(self.localizer.angles)} 个模板方向)")
+        except Exception as e:
+            self.localizer_error = str(e)
+            print(f"[方位] HRTF 定位模型加载失败，双声道模式无法显示箭头: {e}")
 
     def _callback(self, in_data, frame_count, time_info, status):
         """pyaudiowpatch 回调：in_data 是原始字节"""
@@ -174,78 +191,12 @@ class AudioAnalyzer:
             self.on_event(result)
         return (None, pyaudio.paContinue)
 
-    def _compute_direction_stereo(self, left, right):
-        """
-        立体声方向计算（增强版）：
-        1. 能量差（高频可靠）
-        2. 互相关ITD（低频可靠，时间差）
-        3. 多频段加权融合
-        返回 direction (-1..1)，-1=左，1=右
-        """
-        n = len(left)
-        sr = self.sample_rate
-
-        # ---- 能量差方向 ----
-        rms_l = float(np.sqrt(np.mean(left ** 2)))
-        rms_r = float(np.sqrt(np.mean(right ** 2)))
-        denom = rms_l + rms_r + 1e-9
-        dir_energy = (rms_r - rms_l) / denom
-
-        # ---- 互相关 ITD 方向 ----
-        # 搜索范围 ±40 样本（48kHz 下约 ±0.83ms，覆盖人头最大ITD）
-        max_lag = min(40, n // 4)
-        # 归一化互相关
-        left_n = left - np.mean(left)
-        right_n = right - np.mean(right)
-        corr = np.correlate(left_n, right_n, mode='full')
-        mid = len(corr) // 2
-        search = corr[mid - max_lag:mid + max_lag + 1]
-        best_lag = np.argmax(search) - max_lag  # 正=右超前(声音从右来)
-        # 归一化到 -1..1，最大lag对应极端方向
-        dir_itd = float(np.clip(best_lag / max_lag, -1.0, 1.0))
-
-        # ---- 多频段方向 ----
-        # 分低/中/高三段，分别算能量差方向
-        mono = (left + right) / 2.0
-        fft_l = np.abs(np.fft.rfft(left * np.hanning(n)))
-        fft_r = np.abs(np.fft.rfft(right * np.hanning(n)))
-        freqs = np.fft.rfftfreq(n, 1.0 / sr)
-
-        def band_dir(lo, hi):
-            m = (freqs >= lo) & (freqs <= hi)
-            el = float(np.sum(fft_l[m])) + 1e-9
-            er = float(np.sum(fft_r[m])) + 1e-9
-            return (er - el) / (el + er)
-
-        dir_low  = band_dir(20, 300)     # 低频：ITD更可靠
-        dir_mid  = band_dir(300, 3000)   # 中频：混合
-        dir_high = band_dir(3000, 12000) # 高频：能量差更可靠
-
-        # 加权融合：高频用能量差，低频用ITD
-        dir_fused = (
-            dir_energy * 0.35 +          # 全局能量差
-            dir_itd * 0.25 +             # 时间差
-            dir_low * 0.10 +             # 低频能量差(辅助)
-            dir_mid * 0.15 +             # 中频
-            dir_high * 0.15              # 高频(脚步声主要频段)
-        )
-
-        # 应用方向增益并裁剪
-        direction = float(np.clip(dir_fused * CONFIG["direction_gain"], -1.0, 1.0))
-
-        # 指数平滑
-        self.smoothed_dir = (self.smoothed_dir * (1 - self.dir_smooth_alpha)
-                              + direction * self.dir_smooth_alpha)
-
-        return self.smoothed_dir, rms_l, rms_r
-
     def _compute_angle_multichannel(self, block):
         """
         多声道(4/5.1/7.1) 360° 方位角计算。
         利用各声道能量加权向量和，返回 angle (0..360°，0=正右，90=正前)
         以及总能量 rms。
         坐标系：数学极坐标，0°=右，90°=上(前)，逆时针为正。
-        这样和原立体声绘制逻辑一致。
         """
         ch = block.shape[1]
         rms_per_ch = []
@@ -260,7 +211,7 @@ class AudioAnalyzer:
         elif ch >= 4:
             angle_map = CHANNEL_ANGLES_4
         else:
-            return None, 0.0  # 不足4声道，退回立体声模式
+            return None, 0.0  # 不足4声道，走双耳 HRTF 模式
 
         # 加权向量和（游戏方位角：0°=正前，顺时针）
         # 转换为数学极坐标：math_angle = 90 - game_angle
@@ -318,32 +269,26 @@ class AudioAnalyzer:
             return None
 
         ch = block.shape[1]
-        angle = None          # 数学极坐标角度(度)，None=用立体声direction
-        direction = 0.0
+        multi = ch >= 4
+        angle = None
         concentration = 1.0
 
-        if ch >= 4:
-            # 多声道模式：360° 定位
-            result = self._compute_angle_multichannel(block)
-            if result[0] is not None:
-                angle, rms, concentration = result
-                # 同时从 angle 反推 direction（用于兼容）
-                # angle 90°=前, 0°=右, 180°=左
-                if angle <= 180:
-                    direction = (90 - angle) / 90.0  # 右→1, 前→0, 左→-1
-                else:
-                    direction = (90 - angle) / 90.0
-                    direction = float(np.clip(direction, -1.0, 1.0))
-            else:
-                # 多声道计算失败，退回立体声
-                left, right = block[:, 0], block[:, 1]
-                direction, rms_l, rms_r = self._compute_direction_stereo(left, right)
-                rms = (rms_l + rms_r) / 2.0
-        else:
-            # 立体声模式
+        if ch == 2:
+            # 无论当前是否超过触发门限，都把音频送进滚动 STFT 历史，
+            # 这样活动检测才能用安静帧估底噪。
+            if self.localizer is not None:
+                self.localizer.push(block)
             left, right = block[:, 0], block[:, 1]
-            direction, rms_l, rms_r = self._compute_direction_stereo(left, right)
+            rms_l = float(np.sqrt(np.mean(left ** 2)))
+            rms_r = float(np.sqrt(np.mean(right ** 2)))
             rms = (rms_l + rms_r) / 2.0
+        elif multi:
+            result = self._compute_angle_multichannel(block)
+            if result[0] is None:
+                return None
+            angle, rms, concentration = result
+        else:
+            return None
 
         # ---- 自适应噪声底噪 ----
         if rms < self.noise_floor * 4.0:
@@ -384,16 +329,48 @@ class AudioAnalyzer:
 
         snr = rms / (self.noise_floor + 1e-9)
         intensity = float(np.clip((snr - CONFIG["snr_threshold"]) / 6.0, 0.0, 1.0))
-        # 多声道方向集中度也影响强度（方向越明确越亮）
-        if ch >= 4:
+
+        if multi:
+            # 多声道：方向集中度也影响强度（仅影响透明度，不影响距离/半径）
             intensity = intensity * (0.5 + 0.5 * concentration)
+            azimuth = wrap_azimuth(90.0 - angle)   # math角 → 0=前, +90=右
+            return {
+                "azimuth": float(azimuth),
+                "clock": azimuth_to_clock(azimuth),
+                "type": best_key,
+                "intensity": float(intensity),
+                "accepted": True,
+                "loss": 0.0,
+                "margin": 1.0,
+                "time": time.time(),
+                "channels": ch,
+            }
+
+        # ---- 双声道（游戏 HRTF 双耳渲染）：HRTF 模板匹配 360° ----
+        if self.localizer is None:
+            return None
+        est = self.localizer.estimate(min_new_frames=LOCALIZER_UPDATE_FRAMES)
+        if est is None:
+            return None
+
+        azimuth = float(est["azimuth_deg"])
+        now = time.time()
+        if (now - self._last_log_time > 0.6) or (est["clock"] != self._last_log_clock):
+            self._last_log_time = now
+            self._last_log_clock = est["clock"]
+            print(f"[方位] {est['clock']}点 ({azimuth:+.0f}°) | "
+                  f"拟合残差={est['loss']:.2f} 余量={est['margin']:.2f} | "
+                  f"{est['status']} | {best_key}")
 
         return {
-            "direction": direction,
-            "angle": angle,           # 数学极坐标角度(度)，None=立体声模式
-            "intensity": intensity,
+            "azimuth": azimuth,
+            "clock": int(est["clock"]),
             "type": best_key,
-            "time": time.time(),
+            "intensity": float(intensity),
+            "accepted": bool(est["accepted"]),
+            "loss": float(est["loss"]),
+            "margin": float(est["margin"]),
+            "time": now,
             "channels": ch,
         }
 
@@ -401,6 +378,7 @@ class AudioAnalyzer:
         """通用打开流方法"""
         self.channels = max(2, channels)
         self.sample_rate = int(rate)
+        self._prepare_localizer()
         self.stream = self.p.open(
             format=pyaudio.paInt16,
             channels=self.channels,
@@ -478,6 +456,9 @@ class AudioAnalyzer:
             ch = max(2, dev_info.get("maxOutputChannels", 2))
             rate = int(dev_info["defaultSampleRate"])
             print(f"[音频] 尝试 as_loopback: {dev_info['name']}")
+            self.channels = ch
+            self.sample_rate = rate
+            self._prepare_localizer()
             self.stream = self.p.open(
                 format=pyaudio.paInt16,
                 channels=ch,
@@ -490,8 +471,6 @@ class AudioAnalyzer:
             )
             self.stream.start_stream()
             self.running = True
-            self.channels = ch
-            self.sample_rate = rate
             self.device_name = dev_info["name"]
             self.is_loopback = True
             print(f"[音频] 系统音频捕获已启动 (as_loopback: {dev_info['name']})")
@@ -514,6 +493,9 @@ class AudioAnalyzer:
 
         # ---- 策略4: 默认输入设备（降级）----
         try:
+            self.channels = 2
+            self.sample_rate = SAMPLE_RATE
+            self._prepare_localizer()
             self.stream = self.p.open(
                 format=pyaudio.paInt16,
                 channels=2,
@@ -524,8 +506,6 @@ class AudioAnalyzer:
             )
             self.stream.start_stream()
             self.running = True
-            self.channels = 2
-            self.sample_rate = SAMPLE_RATE
             self.device_name = "默认输入设备"
             self.is_loopback = False
             print("[音频] 已降级到默认输入设备（可能是麦克风，录不到游戏声）")
@@ -549,6 +529,7 @@ class AudioAnalyzer:
             except Exception:
                 pass
             self.p = None
+        self.localizer = None
 
     def get_status(self):
         """返回音频状态描述"""
@@ -559,7 +540,7 @@ class AudioAnalyzer:
         return f"{self.device_name[:22]} | {ch_name} | {self.sample_rate//1000}k Hz | {lb_tag}"
 
 
-# ============================ 雷达窗口 ============================
+# ============================ 方位箭头覆盖窗口 ============================
 class RadarWidget(QWidget):
     def __init__(self):
         super().__init__()
@@ -571,12 +552,17 @@ class RadarWidget(QWidget):
         self.move((screen.width() - WIN_W) // 2,
                   (screen.height() - WIN_H) // 2)
 
-        self.events        = []
+        self.arrow         = None
         self.lock          = threading.Lock()
         self.opacity       = 0.95
         self.click_through = True
         self.setWindowOpacity(self.opacity)
         self.status_msg    = ""
+        self._label_font = QFont("Microsoft YaHei UI")
+        self._label_font.setPixelSize(11)
+        self._label_font.setBold(True)
+
+        self._last_tick_time = time.time()
 
         self.analyzer = AudioAnalyzer(self._on_audio_event)
         if not self.analyzer.start():
@@ -590,32 +576,55 @@ class RadarWidget(QWidget):
 
     # ---------- 音频事件 ----------
     def _on_audio_event(self, event):
+        now = event.get("time", time.time())
+        life = max(0.05, float(CONFIG["event_lifetime"]))
+        az = wrap_azimuth(float(event["azimuth"]))
         with self.lock:
-            merged = False
-            for ev in self.events:
-                # 多声道模式用 angle 比较，立体声用 direction
-                if ev["type"] == event["type"]:
-                    if event.get("angle") is not None and ev.get("angle") is not None:
-                        ang_diff = abs(ev["angle"] - event["angle"])
-                        ang_diff = min(ang_diff, 360 - ang_diff)
-                        dir_close = ang_diff < 30  # 30度内合并
-                    else:
-                        dir_close = abs(ev["direction"] - event["direction"]) < 0.25
-                    if dir_close and time.time() - ev["time"] < 0.25:
-                        if event["intensity"] > ev["intensity"]:
-                            ev["intensity"] = event["intensity"]
-                        ev["time"] = event["time"]
-                        merged = True
-                        break
-            if not merged:
-                self.events.append(event)
-            if len(self.events) > MAX_EVENTS:
-                self.events = self.events[-MAX_EVENTS:]
+            arrow = self.arrow
+            gap = None if arrow is None else now - arrow["time"]
+            # 没有箭头 / 箭头已经过期 / 沉默了一小段：这是一个新的声音，
+            # 直接在最新方向出现。
+            if arrow is None or gap >= life or gap > RETARGET_MAX_GAP:
+                self.arrow = {
+                    "display_az": az,
+                    "target_az": az,
+                    "type": event.get("type", "unknown"),
+                    "intensity": float(event.get("intensity", 0.0)),
+                    "accepted": bool(event.get("accepted", True)),
+                    "time": now,
+                    "appear_time": now,
+                }
+            else:
+                # 声音还在持续：不新开箭头，只更新目标方向。
+                # 显示角 display_az 由 _tick() 平滑转向 target_az。
+                arrow["target_az"] = az
+                arrow["time"] = now
+                arrow["type"] = event.get("type", arrow.get("type", "unknown"))
+                arrow["accepted"] = bool(event.get("accepted", True))
+                arrow["intensity"] = float(event.get("intensity", 0.0))
 
     def _tick(self):
         now = time.time()
+        life = max(0.05, float(CONFIG["event_lifetime"]))
         with self.lock:
-            self.events = [e for e in self.events if now - e["time"] < CONFIG["event_lifetime"]]
+            arrow = self.arrow
+            if arrow is not None:
+                if now - arrow["time"] >= life:
+                    self.arrow = None
+                else:
+                    dt = min(0.12, max(0.0, now - self._last_tick_time))
+                    delta = wrap_azimuth(arrow["target_az"] - arrow["display_az"])
+                    if abs(delta) > 0.01:
+                        # 指数趋近：大转角先快后慢，经过钟点边界时不会跳变
+                        k = 1.0 - math.exp(-dt / ARROW_ANIM_TAU)
+                        step = delta * k
+                        max_step = ARROW_MAX_TURN_SPEED * dt
+                        step = max(-max_step, min(max_step, step))
+                        arrow["display_az"] = wrap_azimuth(arrow["display_az"] + step)
+                        rest = wrap_azimuth(arrow["target_az"] - arrow["display_az"])
+                        if abs(rest) < 0.3:
+                            arrow["display_az"] = arrow["target_az"]
+        self._last_tick_time = now
         self.update()
 
     # ---------- 交互 ----------
@@ -669,19 +678,14 @@ class RadarWidget(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        cx = WIN_W / 2.0
+        cy = WIN_H / 2.0
+        self._draw_arrows(p, cx, cy)
+        self._draw_crosshair(p, cx, cy)
+        p.end()
 
-        cx = WIN_W / 2
-        cy = WIN_H / 2
-        r  = RADAR_DIAMETER / 2
-        shape = CONFIG.get("shape", "circle")
-
-        self._draw_frame(p, cx, cy, r, shape)
-        self._draw_events(p, cx, cy, r, shape)
-        self._draw_crosshair(p, cx, cy, shape)
-
-    def _draw_crosshair(self, p, cx, cy, shape):
-        """绘制中心准星：十字/圆点/关闭"""
+    def _draw_crosshair(self, p, cx, cy):
+        """可选的屏幕中心准星：十字/圆点/关闭（不属于雷达，不表示远近）"""
         style = CONFIG.get("crosshair_style", "cross")
         if style == "off":
             return
@@ -694,166 +698,112 @@ class RadarWidget(QWidget):
             p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(cx, cy), size * 0.4, size * 0.4)
         elif style == "cross":
-            # 十字准星：带中心缺口的四条线，游戏风格
-            gap = size * 0.25   # 中心缺口
-            arm = size           # 线长
+            gap = size * 0.25
+            arm = size
             pen = QPen(color, 2)
             p.setPen(pen)
-            # 上
             p.drawLine(QPointF(cx, cy - gap), QPointF(cx, cy - gap - arm))
-            # 下
             p.drawLine(QPointF(cx, cy + gap), QPointF(cx, cy + gap + arm))
-            # 左
             p.drawLine(QPointF(cx - gap, cy), QPointF(cx - gap - arm, cy))
-            # 右
             p.drawLine(QPointF(cx + gap, cy), QPointF(cx + gap + arm, cy))
-            # 中心微点
             p.setBrush(color)
             p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(cx, cy), 1.2, 1.2)
 
-    def _draw_frame(self, p, cx, cy, r, shape):
-        if shape == "circle":
-            self._draw_circle_frame(p, cx, cy, r)
-        elif shape == "semicircle":
-            self._draw_semicircle_frame(p, cx, cy, r)
-        elif shape == "hbar":
-            self._draw_hbar_frame(p, cx, cy, r)
+    def _arrow_point(self, cx, cy, ux, uy, vx, vy, local_x, local_y):
+        """局部坐标：local_x 沿箭头指向（远离圆心），local_y 为侧向。"""
+        base_x = cx + ARROW_RADIUS * ux
+        base_y = cy + ARROW_RADIUS * uy
+        return QPointF(base_x + local_x * ux + local_y * vx,
+                       base_y + local_x * uy + local_y * vy)
 
-    def _draw_circle_frame(self, p, cx, cy, r):
-        pen = QPen(QColor(27, 94, 32, 220), 2)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawEllipse(QPointF(cx, cy), r, r)
-
-        pen = QPen(QColor(27, 94, 32, 140), 1)
-        p.setPen(pen)
-        for i in range(1, 5):
-            ri = r * i / 5
-            p.drawEllipse(QPointF(cx, cy), ri, ri)
-
-        pen = QPen(QColor(27, 94, 32, 120), 1)
-        p.setPen(pen)
-        p.drawLine(QPointF(cx - r, cy), QPointF(cx + r, cy))
-        p.drawLine(QPointF(cx, cy - r), QPointF(cx, cy + r))
-        for ang in (45, 135):
-            rad = math.radians(ang)
-            p.drawLine(QPointF(cx, cy),
-                       QPointF(cx + r * math.cos(rad), cy - r * math.sin(rad)))
-            p.drawLine(QPointF(cx, cy),
-                       QPointF(cx - r * math.cos(rad), cy + r * math.sin(rad)))
-
-        p.setBrush(QColor(102, 187, 106, 230))
-        p.setPen(Qt.NoPen)
-        d = CONFIG.get("center_dot_size", 4)
-        p.drawEllipse(QPointF(cx, cy), d, d)
-
-    def _draw_semicircle_frame(self, p, cx, cy, r):
-        rect = QRectF(cx - r, cy - r, 2 * r, 2 * r)
-
-        pen = QPen(QColor(27, 94, 32, 220), 2)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawArc(rect, 0, 180 * 16)
-
-        pen = QPen(QColor(27, 94, 32, 140), 1)
-        p.setPen(pen)
-        for i in range(1, 5):
-            ri = r * i / 5
-            sub = QRectF(cx - ri, cy - ri, 2 * ri, 2 * ri)
-            p.drawArc(sub, 0, 180 * 16)
-
-        pen = QPen(QColor(27, 94, 32, 120), 1)
-        p.setPen(pen)
-        p.drawLine(QPointF(cx - r, cy), QPointF(cx + r, cy))
-        p.drawLine(QPointF(cx, cy), QPointF(cx, cy - r))
-        for ang in (45, 135):
-            rad = math.radians(ang)
-            p.drawLine(QPointF(cx, cy),
-                       QPointF(cx + r * math.cos(rad), cy - r * math.sin(rad)))
-
-        p.setBrush(QColor(102, 187, 106, 230))
-        p.setPen(Qt.NoPen)
-        d = CONFIG.get("center_dot_size", 4)
-        p.drawEllipse(QPointF(cx, cy), d, d)
-
-    def _draw_hbar_frame(self, p, cx, cy, r):
-        bar_h = 20
-        pen = QPen(QColor(27, 94, 32, 220), 2)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(QRectF(cx - r, cy - bar_h / 2, 2 * r, bar_h), 6, 6)
-
-        pen = QPen(QColor(102, 187, 106, 200), 2)
-        p.setPen(pen)
-        p.drawLine(QPointF(cx, cy - bar_h / 2 - 4), QPointF(cx, cy + bar_h / 2 + 4))
-
-        pen = QPen(QColor(27, 94, 32, 120), 1)
-        p.setPen(pen)
-        for frac in (-0.75, -0.5, -0.25, 0.25, 0.5, 0.75):
-            x = cx + r * frac
-            p.drawLine(QPointF(x, cy - bar_h / 2), QPointF(x, cy - bar_h / 2 + 5))
-            p.drawLine(QPointF(x, cy + bar_h / 2 - 5), QPointF(x, cy + bar_h / 2))
-
-        p.setBrush(QColor(102, 187, 106, 230))
-        p.setPen(Qt.NoPen)
-        d = CONFIG.get("center_dot_size", 3)
-        p.drawEllipse(QPointF(cx, cy), d, d)
-
-    # ---------- 事件光点绘制 ----------
-    def _draw_events(self, p, cx, cy, r, shape):
+    def _draw_arrows(self, p, cx, cy):
         now = time.time()
-        p.setPen(Qt.NoPen)
-        for e in self.events:
-            age  = now - e["time"]
-            fade = max(0.0, 1.0 - age / CONFIG["event_lifetime"])
-            self._draw_point(p, e, cx, cy, r, shape, fade)
+        life = max(0.05, float(CONFIG["event_lifetime"]))
+        scale = max(0.3, float(CONFIG.get("arrow_size", 1.0)))
+        with self.lock:
+            arrow = None if self.arrow is None else dict(self.arrow)
 
-    def _draw_point(self, p, e, cx, cy, r, shape, fade):
-        st   = type_info(e["type"])
+        if arrow is None:
+            return
+        age = now - arrow["time"]
+        if age >= life:
+            return
+        fade = 1.0 - age / life
+        # 新出现时 40ms 淡入
+        fade *= max(0.0, min(1.0, (now - arrow.get("appear_time", arrow["time"])) / ARROW_FADE_IN))
+        if fade <= 0:
+            return
+
+        display_deg = arrow["display_az"]      # 连续角度，随 _tick 平滑转动
+        az = math.radians(display_deg)         # 0°=正前, +90°=正右
+        # 屏幕坐标：正前=上，正右=右
+        ux = math.sin(az)
+        uy = -math.cos(az)
+        vx = -uy
+        vy = ux
+        clock = azimuth_to_clock(display_deg)
+
+        st = type_info(arrow.get("type", "unknown"))
         base = QColor(st["color"])
-        size = (2 + e["intensity"] * 5) * CONFIG.get("point_size", 1.0)
+        # 低置信只降低不透明度，不改变位置/大小，避免被误当作距离
+        confidence = 1.0 if arrow.get("accepted", True) else 0.68
+        alpha = int(max(0, min(255, 238 * fade * confidence)))
 
-        if shape == "hbar":
-            px = cx + e["direction"] * (r * 0.92)
-            py = cy
-        else:
-            # 优先使用多声道 angle（数学极坐标，度）
-            if e.get("angle") is not None:
-                math_ang = e["angle"]
-            else:
-                # 立体声：direction -1..1 → 左180° 前90° 右0°
-                math_ang = 90 - e["direction"] * 90
+        L = 13.0 * scale
+        W = 8.5 * scale
+        pts = [
+            self._arrow_point(cx, cy, ux, uy, vx, vy, L, 0.0),          # 箭头尖（朝外）
+            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.55, W),
+            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.15, 0.0),
+            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.55, -W),
+        ]
+        poly = QPolygonF(pts)
 
-            rad = math.radians(math_ang)
-            # 距离：强度越大越近（越靠中心）
-            dist = r * (1.0 - e["intensity"] * 0.75)
-            dist = max(r * 0.12, dist)
-            px = cx + dist * math.cos(rad)
-            py = cy - dist * math.sin(rad)
+        # 外发光（提升亮背景/暗背景下的可见度）
+        glow = QColor(base)
+        glow.setAlpha(int(alpha * 0.22))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(glow, 7.0 * scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolygon(poly)
 
-        # 径向渐变光晕
-        glow_size = size * 2.0
-        grad = QRadialGradient(QPointF(px, py), glow_size)
-        c1 = QColor(base)
-        c1.setAlphaF(0.55 * fade)
-        c2 = QColor(base)
-        c2.setAlphaF(0.0)
-        grad.setColorAt(0.0, c1)
-        grad.setColorAt(1.0, c2)
-        p.setBrush(QBrush(grad))
-        p.drawEllipse(QPointF(px, py), glow_size, glow_size)
+        # 深色描边 + 彩色填充
+        p.setPen(QPen(QColor(0, 0, 0, int(185 * fade * confidence)),
+                      2.6 * scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        fill = QColor(base)
+        fill.setAlpha(alpha)
+        p.setBrush(QBrush(fill))
+        p.drawPolygon(poly)
 
-        # 实心主体
-        body = QColor(base)
-        body.setAlphaF(0.9 * fade)
-        p.setBrush(body)
-        p.drawEllipse(QPointF(px, py), size, size)
+        # 中心高光小三角，让箭头更醒目
+        if scale >= 0.6:
+            hi = QColor(255, 255, 255, int(85 * fade * confidence))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(hi))
+            inner = QPolygonF([
+                self._arrow_point(cx, cy, ux, uy, vx, vy, L * 0.78, 0.0),
+                self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.08, W * 0.38),
+                self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.08, -W * 0.38),
+            ])
+            p.drawPolygon(inner)
 
-        # 白色核心
-        core = QColor(255, 255, 255, int(220 * fade))
-        p.setBrush(core)
-        p.drawEllipse(QPointF(px, py), size * 0.35, size * 0.35)
+        # 钟点文字（例如 2点），随箭头一起转，始终显示最近的钟点
+        if CONFIG.get("show_clock_label", True):
+            label = f"{clock}点"
+            p.setFont(self._label_font)
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(label)
+            th = fm.height()
+            label_r = ARROW_RADIUS - 32.0 * scale
+            tx = cx + label_r * ux
+            ty = cy + label_r * uy
+            rect = QRectF(tx - tw / 2.0, ty - th / 2.0, tw, th)
+            p.setPen(QColor(0, 0, 0, int(190 * fade * confidence)))
+            p.drawText(rect.translated(1, 1), Qt.AlignCenter, label)
+            label_color = QColor(base)
+            label_color.setAlpha(int(245 * fade * confidence))
+            p.setPen(label_color)
+            p.drawText(rect, Qt.AlignCenter, label)
 
 
 # ============================ 设置对话框 ============================
@@ -861,18 +811,17 @@ class SettingsDialog(QDialog):
     FIELDS = [
         ("sensitivity",    "灵敏度",        0.5, 2.5, 0.1, 2),
         ("snr_threshold",  "信噪比阈值",    1.0, 5.0, 0.1, 2),
-        ("direction_gain", "方向增益",      1.0, 3.0, 0.1, 2),
         ("noise_gate",     "噪声门下限",    0.001, 0.05, 0.001, 4),
-        ("event_lifetime", "光点存活(秒)",  0.5, 3.0, 0.1, 2),
-        ("point_size",     "光点大小",      0.5, 4.0, 0.1, 1),
+        ("event_lifetime", "箭头存活(秒)",  0.1, 3.0, 0.05, 2),
+        ("arrow_size",     "箭头大小",      0.5, 2.5, 0.1, 1),
     ]
 
     def __init__(self, parent=None, analyzer=None):
         super().__init__(parent)
         self.analyzer = analyzer
-        self.setWindowTitle("雷达设置")
+        self.setWindowTitle("声源箭头设置")
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(340)
 
         layout = QVBoxLayout()
         form = QFormLayout()
@@ -882,15 +831,6 @@ class SettingsDialog(QDialog):
         self.device_combo = QComboBox()
         self._populate_devices()
         form.addRow("音频设备:", self.device_combo)
-
-        # 形状选择
-        self.shape_combo = QComboBox()
-        for key, name in SHAPE_NAMES.items():
-            self.shape_combo.addItem(name, key)
-        idx = self.shape_combo.findData(CONFIG.get("shape", "circle"))
-        if idx >= 0:
-            self.shape_combo.setCurrentIndex(idx)
-        form.addRow("雷达形状:", self.shape_combo)
 
         # 准星样式选择
         self.crosshair_combo = QComboBox()
@@ -913,10 +853,15 @@ class SettingsDialog(QDialog):
         self.crosshair_color_combo = QComboBox()
         for hex_val, name in CROSSHAIR_COLORS:
             self.crosshair_color_combo.addItem(name, hex_val)
-        idx = self.crosshair_color_combo.findData(CONFIG.get("crosshair_color", "#66BB6A"))
+        idx = self.crosshair_color_combo.findData(CONFIG.get("crosshair_color", "#FF5252"))
         if idx >= 0:
             self.crosshair_color_combo.setCurrentIndex(idx)
         form.addRow("准星颜色:", self.crosshair_color_combo)
+
+        # 钟点文字开关
+        self.clock_checkbox = QCheckBox("显示钟点文字（例如 2点）")
+        self.clock_checkbox.setChecked(bool(CONFIG.get("show_clock_label", True)))
+        form.addRow("", self.clock_checkbox)
 
         # 预设按钮
         preset_row = QHBoxLayout()
@@ -951,7 +896,8 @@ class SettingsDialog(QDialog):
 
         layout.addLayout(form)
 
-        hint = QLabel("修改后点应用，实时生效；切换设备需点应用后重启音频")
+        hint = QLabel("箭头只表示大致方位（12 个钟点），不表示远近。\n"
+                      "修改后点应用实时生效；切换设备需点应用后重启音频。")
         hint.setStyleSheet("color:#888; font-size:11px;")
         layout.addWidget(hint)
 
@@ -993,10 +939,10 @@ class SettingsDialog(QDialog):
                 self.spins[key].setValue(val)
 
     def _apply(self):
-        CONFIG["shape"] = self.shape_combo.currentData()
         CONFIG["crosshair_style"] = self.crosshair_combo.currentData()
         CONFIG["crosshair_size"] = self.crosshair_size_spin.value()
         CONFIG["crosshair_color"] = self.crosshair_color_combo.currentData()
+        CONFIG["show_clock_label"] = self.clock_checkbox.isChecked()
         CONFIG["device_index"] = self.device_combo.currentData()
         for key, *_ in self.FIELDS:
             CONFIG[key] = self.spins[key].value()
@@ -1017,7 +963,7 @@ def main():
     # ---------- 系统托盘 ----------
     tray = QSystemTrayIcon()
     tray.setIcon(app.style().standardIcon(QStyle.SP_ComputerIcon))
-    tray.setToolTip("FPS 音频雷达")
+    tray.setToolTip("FPS 音频雷达 · 声源方位箭头")
 
     menu = QMenu()
 
@@ -1028,61 +974,9 @@ def main():
     act_toggle.triggered.connect(_on_toggle)
     menu.addAction(act_toggle)
 
-    act_hide = QAction("显示/隐藏雷达", menu)
+    act_hide = QAction("显示/隐藏箭头", menu)
     act_hide.triggered.connect(lambda: radar.setVisible(not radar.isVisible()))
     menu.addAction(act_hide)
-
-    # 雷达形状子菜单
-    shape_menu = menu.addMenu("雷达形状")
-    shape_actions = {}
-    def _make_shape_switch(key):
-        def _switch():
-            CONFIG["shape"] = key
-            radar.update()
-            for k, act in shape_actions.items():
-                act.setChecked(k == key)
-        return _switch
-    for key, name in SHAPE_NAMES.items():
-        act = QAction(name, shape_menu, checkable=True)
-        act.setChecked(CONFIG.get("shape", "circle") == key)
-        act.triggered.connect(_make_shape_switch(key))
-        shape_actions[key] = act
-        shape_menu.addAction(act)
-
-    # 方向增益子菜单
-    gain_menu = menu.addMenu("方向增益(准星)")
-    gain_actions = {}
-    GAIN_VALUES = [0.8, 1.0, 1.2, 1.5, 1.8, 2.0]
-    def _make_gain_switch(val):
-        def _switch():
-            CONFIG["direction_gain"] = val
-            for v, act in gain_actions.items():
-                act.setChecked(abs(v - val) < 0.01)
-        return _switch
-    for val in GAIN_VALUES:
-        act = QAction(f"{val:.1f}", gain_menu, checkable=True)
-        act.setChecked(abs(CONFIG.get("direction_gain", 1.0) - val) < 0.01)
-        act.triggered.connect(_make_gain_switch(val))
-        gain_actions[val] = act
-        gain_menu.addAction(act)
-
-    # 中心点大小
-    center_menu = menu.addMenu("中心点大小")
-    center_actions = {}
-    DOT_SIZES = [1, 2, 3, 4, 5, 6, 8]
-    def _make_dot_switch(val):
-        def _switch():
-            CONFIG["center_dot_size"] = val
-            radar.update()
-            for v, act in center_actions.items():
-                act.setChecked(v == val)
-        return _switch
-    for val in DOT_SIZES:
-        act = QAction(f"{val} px", center_menu, checkable=True)
-        act.setChecked(CONFIG.get("center_dot_size", 4) == val)
-        act.triggered.connect(_make_dot_switch(val))
-        center_actions[val] = act
-        center_menu.addAction(act)
 
     # 准星样式
     crosshair_menu = menu.addMenu("准星样式")
@@ -1101,6 +995,14 @@ def main():
         crosshair_actions[key] = act
         crosshair_menu.addAction(act)
 
+    act_clock = QAction("显示钟点文字", menu, checkable=True)
+    act_clock.setChecked(bool(CONFIG.get("show_clock_label", True)))
+    def _on_clock_toggle(checked):
+        CONFIG["show_clock_label"] = bool(checked)
+        radar.update()
+    act_clock.triggered.connect(_on_clock_toggle)
+    menu.addAction(act_clock)
+
     # 重启音频
     act_restart = QAction("重启音频捕获", menu)
     act_restart.triggered.connect(lambda: radar.restart_audio())
@@ -1108,10 +1010,13 @@ def main():
 
     act_settings = QAction("设置...", menu)
     def _open_settings():
+        old_device = CONFIG.get("device_index")
         dlg = SettingsDialog(analyzer=radar.analyzer)
         if dlg.exec_():
-            # 如果设备变了，重启音频
-            radar.restart_audio()
+            radar.update()
+            # 只有设备改变时才重启音频
+            if CONFIG.get("device_index") != old_device:
+                radar.restart_audio()
     act_settings.triggered.connect(_open_settings)
     menu.addAction(act_settings)
 
