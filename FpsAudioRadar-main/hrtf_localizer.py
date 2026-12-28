@@ -270,6 +270,14 @@ class BinauralLocalizer:
         interaural = np.clip(
             1.0 - (self.t_left @ weighted_left + self.t_right @ weighted_right +
                    2.0 * (self.t_cross @ weighted_cross).real), 0.0, 1.0)
+        # ---- 居中 / 非空间化自声线索 ----
+        # 自身脚步/枪声常是居中的 2D 音效：左右声道几乎相同 → side≈0。
+        # 真正经过 HRTF 的侧向声 side/mid 通常远大于 0。
+        # 纯正前(0°)的 HRTF 也是左右对称的，所以也会被一起判为居中。
+        diag_sum = covariance[:, 0, 0].real + covariance[:, 1, 1].real
+        mid_power = float(np.sum(0.25 * (diag_sum + 2.0 * covariance[:, 0, 1].real)[mask]))
+        side_power = float(np.sum(0.25 * (diag_sum - 2.0 * covariance[:, 0, 1].real)[mask]))
+        side_mid_ratio = max(0.0, side_power) / (max(0.0, mid_power) + 1e-30)
         # ---- 耳廓谱形线索（弱权重） ----
         obs_power = np.stack([covariance[:, 0, 0].real, covariance[:, 1, 1].real], axis=-1)
         obs_shape = self._spectral_shape(obs_power)
@@ -301,6 +309,7 @@ class BinauralLocalizer:
             "total_frames": len(frames),
             "steady": steady,
             "weighted_coherence": float(np.sum(coherence * weights)),
+            "side_mid_ratio": float(side_mid_ratio),
             "front_angle": float(self.angles[front_idx]),
             "back_angle": float(self.angles[back_idx]),
             "front_loss": float(total_loss[front_idx]),

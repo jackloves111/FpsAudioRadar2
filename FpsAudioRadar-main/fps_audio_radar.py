@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================
- FPS 听障辅助音频雷达 2.1 — 声源方位箭头版
+ FPS 听障辅助音频雷达 2.2.0 — 声源方位箭头版
 =====================================================================
  功能：捕获系统输出音频（WASAPI 回环），实时分析声源方位，
        在屏幕中央只显示“指向声源方向”的箭头和钟点（1~12点）。
@@ -28,11 +28,13 @@ from PyQt5.QtWidgets import (QApplication, QWidget, QSystemTrayIcon,
                              QMenu, QAction, QStyle, QDialog, QFormLayout,
                              QDoubleSpinBox, QPushButton, QVBoxLayout, QLabel,
                              QComboBox, QHBoxLayout, QCheckBox)
-from PyQt5.QtCore    import Qt, QTimer, QPointF, QRectF
+from PyQt5.QtCore    import Qt, QTimer, QPointF, QRectF, QAbstractNativeEventFilter
 from PyQt5.QtGui     import (QPainter, QColor, QPen, QBrush, QFont,
-                             QPolygonF, QIcon)
+                             QPolygonF, QLinearGradient, QIcon)
 
 from hrtf_localizer import BinauralLocalizer, azimuth_to_clock, wrap_azimuth
+
+APP_VERSION = "2.2.0"
 
 # ============================ 点击穿透 (Windows) ============================
 IS_WINDOWS = platform.system() == "Windows"
@@ -43,6 +45,20 @@ if IS_WINDOWS:
     _WS_EX_LAYERED     = 0x00080000
     _WS_EX_TRANSPARENT = 0x00000020
     _user32            = ctypes.windll.user32
+    # 全局热键 Ctrl+F12
+    _WM_HOTKEY         = 0x0312
+    _MOD_CONTROL       = 0x0002
+    _MOD_NOREPEAT      = 0x4000
+    _VK_F12            = 0x7B
+    _HOTKEY_ID_TOGGLE  = 0x46503231
+    try:
+        _user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int,
+                                           wintypes.UINT, wintypes.UINT]
+        _user32.RegisterHotKey.restype = wintypes.BOOL
+        _user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        _user32.UnregisterHotKey.restype = wintypes.BOOL
+    except Exception:
+        pass
 
 def set_click_through(hwnd, enable):
     """让窗口鼠标事件穿透到下层窗口（enable=True）或恢复正常（False）"""
@@ -54,6 +70,45 @@ def set_click_through(hwnd, enable):
     else:
         styles &= ~_WS_EX_TRANSPARENT
     _user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, styles)
+
+
+class ToggleHotkeyFilter(QAbstractNativeEventFilter):
+    """接收注册到本线程的 WM_HOTKEY（Ctrl+F12 全局生效，游戏在前台也行）。"""
+
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def nativeEventFilter(self, eventType, message):
+        if IS_WINDOWS and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == _WM_HOTKEY and int(msg.wParam) == _HOTKEY_ID_TOGGLE:
+                    self.callback()
+                    return True, 0
+            except Exception as e:
+                print(f"[热键] 处理失败: {e}")
+        return False, 0
+
+
+def register_toggle_hotkey():
+    if not IS_WINDOWS:
+        return False
+    ok = _user32.RegisterHotKey(None, _HOTKEY_ID_TOGGLE,
+                                _MOD_CONTROL | _MOD_NOREPEAT, _VK_F12)
+    if ok:
+        print("[热键] 已注册 Ctrl+F12：开启/关闭功能")
+    else:
+        print("[热键] Ctrl+F12 注册失败（可能被其它程序占用）；仍可用托盘菜单开关")
+    return bool(ok)
+
+
+def unregister_toggle_hotkey():
+    if IS_WINDOWS:
+        try:
+            _user32.UnregisterHotKey(None, _HOTKEY_ID_TOGGLE)
+        except Exception:
+            pass
 
 # ============================ 全局配置 ============================
 SAMPLE_RATE    = 48000
@@ -70,6 +125,7 @@ RETARGET_MAX_GAP = 0.22        # 超过此间隔没有新方向就视为新的�
 NOISE_GATE     = 0.008
 SENSITIVITY    = 1.3
 SNR_THRESHOLD  = 1.8
+CENTERED_SIDE_MAX = 0.10       # side/mid 能量比低于此值 → 视为居中声（自声）过滤
 
 # ===== 运行时可配置参数 =====
 CONFIG = {
@@ -79,6 +135,8 @@ CONFIG = {
     "event_lifetime":   EVENT_LIFETIME,
     "arrow_size":       1.0,           # 箭头大小倍率
     "show_clock_label": True,          # 显示“几点”文字
+    "filter_centered":  True,          # 过滤居中的自声（正前方也会一起被过滤）
+    "reject_low_confidence": True,     # 前后模糊/拟合差的方向不显示箭头
     "crosshair_style":  "cross",       # cross / dot / off
     "crosshair_size":   10,            # 准星尺寸（像素）
     "crosshair_color":  "#FF5252",     # 准星颜色
@@ -164,6 +222,7 @@ class AudioAnalyzer:
         self.localizer_error = ""
         self._last_log_time = 0.0
         self._last_log_clock = None
+        self._last_filter_log_time = 0.0
 
     def _prepare_localizer(self):
         """双声道模式：加载 HRTF 模板（约 60ms，一次性）。"""
@@ -355,11 +414,27 @@ class AudioAnalyzer:
 
         azimuth = float(est["azimuth_deg"])
         now = time.time()
+        side_ratio = float(est.get("side_mid_ratio", 1.0))
+        # 自身脚步/枪声常是居中的 2D 音效：左右几乎相同，side≈0。
+        # 这种声音没有可利用的方位线索，不再把它硬判成 6 点/12 点。
+        if CONFIG.get("filter_centered", True) and side_ratio < CENTERED_SIDE_MAX:
+            if now - self._last_filter_log_time > 0.6:
+                self._last_filter_log_time = now
+                print(f"[过滤] 居中自声 (侧/中能量比={side_ratio:.4f} < "
+                      f"{CENTERED_SIDE_MAX:.2f})，不显示箭头")
+            return None
+        if CONFIG.get("reject_low_confidence", True) and not est["accepted"]:
+            if now - self._last_filter_log_time > 0.6:
+                self._last_filter_log_time = now
+                print(f"[过滤] 低置信方位 (拟合残差={est['loss']:.2f} 余量={est['margin']:.2f} "
+                      f"{est['status']})，不显示箭头")
+            return None
         if (now - self._last_log_time > 0.6) or (est["clock"] != self._last_log_clock):
             self._last_log_time = now
             self._last_log_clock = est["clock"]
             print(f"[方位] {est['clock']}点 ({azimuth:+.0f}°) | "
                   f"拟合残差={est['loss']:.2f} 余量={est['margin']:.2f} | "
+                  f"侧中比={side_ratio:.3f} | "
                   f"{est['status']} | {best_key}")
 
         return {
@@ -558,9 +633,15 @@ class RadarWidget(QWidget):
         self.click_through = True
         self.setWindowOpacity(self.opacity)
         self.status_msg    = ""
+        self.enabled       = True
         self._label_font = QFont("Microsoft YaHei UI")
         self._label_font.setPixelSize(11)
         self._label_font.setBold(True)
+        self._toast_font = QFont("Microsoft YaHei UI")
+        self._toast_font.setPixelSize(12)
+        self._toast_font.setBold(True)
+        self.toast = None
+        self._toast_serial = 0
 
         self._last_tick_time = time.time()
 
@@ -576,6 +657,8 @@ class RadarWidget(QWidget):
 
     # ---------- 音频事件 ----------
     def _on_audio_event(self, event):
+        if not self.enabled:
+            return
         now = event.get("time", time.time())
         life = max(0.05, float(CONFIG["event_lifetime"]))
         az = wrap_azimuth(float(event["azimuth"]))
@@ -604,6 +687,8 @@ class RadarWidget(QWidget):
                 arrow["intensity"] = float(event.get("intensity", 0.0))
 
     def _tick(self):
+        if not self.enabled:
+            return
         now = time.time()
         life = max(0.05, float(CONFIG["event_lifetime"]))
         with self.lock:
@@ -661,8 +746,74 @@ class RadarWidget(QWidget):
         self._apply_click_through()
         return self.click_through
 
+    def set_enabled(self, enabled):
+        """总开关：关闭时停止音频回环、方位解算和30ms绘制定时器。"""
+        enabled = bool(enabled)
+        if enabled == self.enabled:
+            return
+        self.enabled = enabled
+        if enabled:
+            self._last_tick_time = time.time()
+            with self.lock:
+                self.arrow = None
+            # 重新开始捕获前重置噪声底和日志限频状态
+            self.analyzer.noise_floor = CONFIG["noise_gate"]
+            self.analyzer.rms_hist.clear()
+            self.analyzer.angle_initialized = False
+            self.analyzer.smoothed_angle = 90.0
+            self.analyzer._last_log_time = 0.0
+            self.analyzer._last_log_clock = None
+            self.analyzer._last_filter_log_time = 0.0
+            if not self.analyzer.start():
+                self.status_msg = "音频捕获失败"
+            else:
+                self.status_msg = ""
+            self.timer.start(30)
+            self.setVisible(True)
+            self.update()
+            print("[功能] 已开启：音频捕获、方位解算和箭头显示已恢复 (Ctrl+F12 关闭)")
+            self.show_toast("已开启 · Ctrl+F12 关闭", "#4ADE80", 1.6)
+        else:
+            self.timer.stop()
+            with self.lock:
+                self.arrow = None
+            self.analyzer.stop()
+            self.setVisible(False)
+            print("[功能] 已关闭：音频捕获、方位解算和绘制已停止 (Ctrl+F12 开启)")
+            # 关闭后仍短暂显示提示，到期后自动隐藏窗口
+            self.show_toast("已关闭 · Ctrl+F12 开启", "#FFB74D", 2.0)
+            return
+        self.update()
+
+    def show_toast(self, text, accent="#4ADE80", duration=1.6):
+        """在屏幕中央下方短暂显示开关提示（不参与音频分析）。"""
+        self._toast_serial += 1
+        serial = self._toast_serial
+        now = time.time()
+        self.toast = {"text": text, "accent": QColor(accent),
+                      "until": now + duration, "serial": serial}
+        if not self.enabled:
+            self.setVisible(True)
+        self.update()
+        QTimer.singleShot(max(50, int(duration * 1000) + 20),
+                          lambda: self._expire_toast(serial))
+
+    def _expire_toast(self, serial):
+        if self.toast is None or self.toast.get("serial") != serial:
+            return
+        self.toast = None
+        if not self.enabled:
+            self.setVisible(False)
+        self.update()
+
+    def toggle_enabled(self):
+        self.set_enabled(not self.enabled)
+        return self.enabled
+
     def restart_audio(self):
         """重启音频捕获（切换设备后调用）"""
+        if not self.enabled:
+            return
         self.analyzer.stop()
         time.sleep(0.1)
         if not self.analyzer.start():
@@ -680,9 +831,45 @@ class RadarWidget(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         cx = WIN_W / 2.0
         cy = WIN_H / 2.0
-        self._draw_arrows(p, cx, cy)
-        self._draw_crosshair(p, cx, cy)
+        if self.enabled:
+            self._draw_arrows(p, cx, cy)
+            self._draw_crosshair(p, cx, cy)
+        self._draw_toast(p, cx, cy)
         p.end()
+
+    def _draw_toast(self, p, cx, cy):
+        """屏幕中央下方的开启/关闭 HUD 提示胶囊。"""
+        toast = self.toast
+        if toast is None or time.time() >= toast["until"]:
+            return
+        text = toast["text"]
+        accent = QColor(toast["accent"])
+        p.setFont(self._toast_font)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(text)
+        th = fm.height()
+        pad_x, pad_y = 15.0, 6.0
+        dot_d, gap = 6.0, 8.0
+        w = tw + pad_x * 2 + dot_d + gap
+        h = th + pad_y * 2
+        rect = QRectF(cx - w / 2.0, cy + 30.0, w, h)
+        # 外发光
+        p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 45), 5.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(rect.adjusted(-1, -1, 1, 1), h / 2.0, h / 2.0)
+        # 深色胶囊 + 类型色描边
+        p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 190), 1.2))
+        p.setBrush(QColor(5, 11, 18, 225))
+        p.drawRoundedRect(rect, h / 2.0, h / 2.0)
+        # 左侧强调点
+        p.setPen(Qt.NoPen)
+        p.setBrush(accent)
+        p.drawEllipse(QPointF(rect.left() + pad_x + dot_d / 2.0, rect.center().y()),
+                      dot_d / 2.0, dot_d / 2.0)
+        # 文字
+        p.setPen(QColor(245, 250, 255, 250))
+        p.drawText(QRectF(rect.left() + pad_x + dot_d + gap, rect.top(),
+                          tw + 2.0, h), Qt.AlignVCenter | Qt.AlignLeft, text)
 
     def _draw_crosshair(self, p, cx, cy):
         """可选的屏幕中心准星：十字/圆点/关闭（不属于雷达，不表示远近）"""
@@ -717,6 +904,24 @@ class RadarWidget(QWidget):
         return QPointF(base_x + local_x * ux + local_y * vx,
                        base_y + local_x * uy + local_y * vy)
 
+    def _polar_point(self, cx, cy, radius, angle_rad):
+        """极坐标：angle_rad 0=正前（屏幕上方），顺时针为正。"""
+        return QPointF(cx + radius * math.sin(angle_rad),
+                       cy - radius * math.cos(angle_rad))
+
+    def _crescent_polygon(self, cx, cy, angle_rad, radius, half_span_rad,
+                          half_thick, steps=36):
+        """现代 FPS 指示弧：中间厚、两端收尖的月牙形拖尾。"""
+        outer, inner = [], []
+        for i in range(steps + 1):
+            t = -1.0 + 2.0 * i / steps
+            ang = angle_rad + t * half_span_rad
+            taper = max(0.0, math.cos(t * math.pi * 0.5)) ** 0.8
+            thick = half_thick * taper
+            outer.append(self._polar_point(cx, cy, radius + thick, ang))
+            inner.append(self._polar_point(cx, cy, radius - thick, ang))
+        return QPolygonF(outer + list(reversed(inner)))
+
     def _draw_arrows(self, p, cx, cy):
         now = time.time()
         life = max(0.05, float(CONFIG["event_lifetime"]))
@@ -748,62 +953,109 @@ class RadarWidget(QWidget):
         base = QColor(st["color"])
         # 低置信只降低不透明度，不改变位置/大小，避免被误当作距离
         confidence = 1.0 if arrow.get("accepted", True) else 0.68
-        alpha = int(max(0, min(255, 238 * fade * confidence)))
+        strength = fade * confidence
+        alpha = int(max(0, min(255, 238 * strength)))
 
-        L = 13.0 * scale
-        W = 8.5 * scale
+        # ---------- 现代 FPS 方位指示器 ----------
+        # 结构：柔和外光 + 两端收尖的弧形拖尾 + 带高光的箭头 + HUD 钟点胶囊
+        half_span = math.radians(14.0)
+
+        # 1) 外发光：两层逐渐收窄的月牙，模拟 HUD 的柔光
+        for glow_thick, glow_alpha in ((6.3 * scale, 24), (4.6 * scale, 38)):
+            glow_poly = self._crescent_polygon(
+                cx, cy, az, ARROW_RADIUS, half_span * 1.08, glow_thick)
+            glow_color = QColor(base)
+            glow_color.setAlpha(int(glow_alpha * strength))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(glow_color))
+            p.drawPolygon(glow_poly)
+
+        # 2) 弧形拖尾主体（月牙，中间厚、两端收尖）
+        crescent = self._crescent_polygon(
+            cx, cy, az, ARROW_RADIUS, half_span, 3.6 * scale)
+        p.setPen(QPen(QColor(0, 0, 0, int(90 * strength)),
+                      1.2 * scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        trail = QColor(base)
+        trail.setAlpha(int(alpha * 0.66))
+        p.setBrush(QBrush(trail))
+        p.drawPolygon(crescent)
+
+        # 弧形中央的白色细高光，让拖尾有层次
+        core = self._crescent_polygon(
+            cx, cy, az, ARROW_RADIUS, half_span * 0.60, 0.95 * scale)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, int(alpha * 0.48)))
+        p.drawPolygon(core)
+
+        # 3) 箭头：更修长的箭簇 + 渐变填充 + 白芯高光
+        L = 21.0 * scale
+        W = 10.5 * scale
         pts = [
-            self._arrow_point(cx, cy, ux, uy, vx, vy, L, 0.0),          # 箭头尖（朝外）
-            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.55, W),
-            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.15, 0.0),
-            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.55, -W),
+            self._arrow_point(cx, cy, ux, uy, vx, vy, L, 0.0),
+            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.40, W),
+            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.08, 0.0),
+            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.40, -W),
         ]
         poly = QPolygonF(pts)
 
-        # 外发光（提升亮背景/暗背景下的可见度）
-        glow = QColor(base)
-        glow.setAlpha(int(alpha * 0.22))
+        # 箭头外发光
+        arrow_glow = QColor(base)
+        arrow_glow.setAlpha(int(alpha * 0.20))
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(glow, 7.0 * scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(arrow_glow, 8.0 * scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPolygon(poly)
 
-        # 深色描边 + 彩色填充
-        p.setPen(QPen(QColor(0, 0, 0, int(185 * fade * confidence)),
-                      2.6 * scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        fill = QColor(base)
-        fill.setAlpha(alpha)
-        p.setBrush(QBrush(fill))
+        # 渐变色：尾部偏深、箭尖更亮
+        grad = QLinearGradient(
+            self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.4, 0.0),
+            self._arrow_point(cx, cy, ux, uy, vx, vy, L, 0.0))
+        tail_color = QColor(base).darker(112)
+        tail_color.setAlpha(int(alpha * 0.86))
+        tip_color = QColor(base).lighter(128)
+        tip_color.setAlpha(alpha)
+        grad.setColorAt(0.0, tail_color)
+        grad.setColorAt(0.62, QColor(base).lighter(108))
+        grad.setColorAt(1.0, tip_color)
+
+        p.setPen(QPen(QColor(0, 0, 0, int(185 * strength)),
+                      2.1 * scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(QBrush(grad))
         p.drawPolygon(poly)
 
-        # 中心高光小三角，让箭头更醒目
+        # 白芯高光（小三角）
         if scale >= 0.6:
-            hi = QColor(255, 255, 255, int(85 * fade * confidence))
+            hi = QColor(255, 255, 255, int(alpha * 0.32))
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(hi))
             inner = QPolygonF([
-                self._arrow_point(cx, cy, ux, uy, vx, vy, L * 0.78, 0.0),
-                self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.08, W * 0.38),
-                self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.08, -W * 0.38),
+                self._arrow_point(cx, cy, ux, uy, vx, vy, L * 0.72, 0.0),
+                self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.02, W * 0.30),
+                self._arrow_point(cx, cy, ux, uy, vx, vy, -L * 0.02, -W * 0.30),
             ])
             p.drawPolygon(inner)
 
-        # 钟点文字（例如 2点），随箭头一起转，始终显示最近的钟点
+        # 4) 钟点文字：深色 HUD 胶囊 + 类型色描边
         if CONFIG.get("show_clock_label", True):
             label = f"{clock}点"
             p.setFont(self._label_font)
             fm = p.fontMetrics()
             tw = fm.horizontalAdvance(label)
             th = fm.height()
-            label_r = ARROW_RADIUS - 32.0 * scale
+            label_r = ARROW_RADIUS - 36.0 * scale
             tx = cx + label_r * ux
             ty = cy + label_r * uy
-            rect = QRectF(tx - tw / 2.0, ty - th / 2.0, tw, th)
-            p.setPen(QColor(0, 0, 0, int(190 * fade * confidence)))
-            p.drawText(rect.translated(1, 1), Qt.AlignCenter, label)
-            label_color = QColor(base)
-            label_color.setAlpha(int(245 * fade * confidence))
-            p.setPen(label_color)
-            p.drawText(rect, Qt.AlignCenter, label)
+            pill_w = tw + 14.0
+            pill_h = th + 4.0
+            pill = QRectF(tx - pill_w / 2.0, ty - pill_h / 2.0, pill_w, pill_h)
+            border = QColor(base)
+            border.setAlpha(int(150 * strength))
+            p.setPen(QPen(border, 1.1, Qt.SolidLine))
+            p.setBrush(QColor(4, 10, 16, int(158 * strength)))
+            p.drawRoundedRect(pill, pill_h / 2.0, pill_h / 2.0)
+            text_color = QColor(245, 250, 255)
+            text_color.setAlpha(int(245 * strength))
+            p.setPen(text_color)
+            p.drawText(pill, Qt.AlignCenter, label)
 
 
 # ============================ 设置对话框 ============================
@@ -862,6 +1114,16 @@ class SettingsDialog(QDialog):
         self.clock_checkbox = QCheckBox("显示钟点文字（例如 2点）")
         self.clock_checkbox.setChecked(bool(CONFIG.get("show_clock_label", True)))
         form.addRow("", self.clock_checkbox)
+
+        # 居中自声过滤
+        self.centered_checkbox = QCheckBox("过滤居中的自声（正前方的敌人也会一起被过滤）")
+        self.centered_checkbox.setChecked(bool(CONFIG.get("filter_centered", True)))
+        form.addRow("", self.centered_checkbox)
+
+        # 低置信度不显示
+        self.confidence_checkbox = QCheckBox("低置信不显示（前后模糊或拟合差时不猜方向）")
+        self.confidence_checkbox.setChecked(bool(CONFIG.get("reject_low_confidence", True)))
+        form.addRow("", self.confidence_checkbox)
 
         # 预设按钮
         preset_row = QHBoxLayout()
@@ -943,6 +1205,8 @@ class SettingsDialog(QDialog):
         CONFIG["crosshair_size"] = self.crosshair_size_spin.value()
         CONFIG["crosshair_color"] = self.crosshair_color_combo.currentData()
         CONFIG["show_clock_label"] = self.clock_checkbox.isChecked()
+        CONFIG["filter_centered"] = self.centered_checkbox.isChecked()
+        CONFIG["reject_low_confidence"] = self.confidence_checkbox.isChecked()
         CONFIG["device_index"] = self.device_combo.currentData()
         for key, *_ in self.FIELDS:
             CONFIG[key] = self.spins[key].value()
@@ -956,6 +1220,7 @@ class SettingsDialog(QDialog):
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    print(f"[版本] FPS 音频雷达 v{APP_VERSION}")
 
     radar = RadarWidget()
     radar.show()
@@ -963,9 +1228,34 @@ def main():
     # ---------- 系统托盘 ----------
     tray = QSystemTrayIcon()
     tray.setIcon(app.style().standardIcon(QStyle.SP_ComputerIcon))
-    tray.setToolTip("FPS 音频雷达 · 声源方位箭头")
+    tray.setToolTip(f"FPS 音频雷达 v{APP_VERSION} · 声源方位箭头")
 
     menu = QMenu()
+
+    act_enable = QAction("功能已开启（Ctrl+F12 关闭）", menu, checkable=True)
+    act_enable.setChecked(True)
+    menu.addAction(act_enable)
+
+    def _refresh_enabled_ui():
+        if radar.enabled:
+            act_enable.setChecked(True)
+            act_enable.setText("功能已开启（Ctrl+F12 关闭）")
+            tray.setToolTip(f"FPS 音频雷达 v{APP_VERSION} · 声源方位箭头（Ctrl+F12 开关）")
+        else:
+            act_enable.setChecked(False)
+            act_enable.setText("功能已关闭（Ctrl+F12 开启）")
+            tray.setToolTip(f"FPS 音频雷达 v{APP_VERSION} · 已关闭（Ctrl+F12 开启）")
+        act_hide.setEnabled(radar.enabled)
+
+    def _set_enabled(enabled):
+        radar.set_enabled(bool(enabled))
+        _refresh_enabled_ui()
+
+    def _toggle_enabled():
+        radar.toggle_enabled()
+        _refresh_enabled_ui()
+
+    act_enable.triggered.connect(_set_enabled)
 
     act_toggle = QAction("切换点击穿透 (当前: 开)", menu)
     def _on_toggle():
@@ -974,8 +1264,11 @@ def main():
     act_toggle.triggered.connect(_on_toggle)
     menu.addAction(act_toggle)
 
-    act_hide = QAction("显示/隐藏箭头", menu)
-    act_hide.triggered.connect(lambda: radar.setVisible(not radar.isVisible()))
+    act_hide = QAction("临时隐藏箭头（仍在分析）", menu)
+    def _toggle_hide():
+        if radar.enabled:
+            radar.setVisible(not radar.isVisible())
+    act_hide.triggered.connect(_toggle_hide)
     menu.addAction(act_hide)
 
     # 准星样式
@@ -1003,6 +1296,20 @@ def main():
     act_clock.triggered.connect(_on_clock_toggle)
     menu.addAction(act_clock)
 
+    act_centered = QAction("过滤居中自声", menu, checkable=True)
+    act_centered.setChecked(bool(CONFIG.get("filter_centered", True)))
+    def _on_centered_toggle(checked):
+        CONFIG["filter_centered"] = bool(checked)
+    act_centered.triggered.connect(_on_centered_toggle)
+    menu.addAction(act_centered)
+
+    act_confidence = QAction("低置信不显示", menu, checkable=True)
+    act_confidence.setChecked(bool(CONFIG.get("reject_low_confidence", True)))
+    def _on_confidence_toggle(checked):
+        CONFIG["reject_low_confidence"] = bool(checked)
+    act_confidence.triggered.connect(_on_confidence_toggle)
+    menu.addAction(act_confidence)
+
     # 重启音频
     act_restart = QAction("重启音频捕获", menu)
     act_restart.triggered.connect(lambda: radar.restart_audio())
@@ -1028,6 +1335,14 @@ def main():
 
     tray.setContextMenu(menu)
     tray.show()
+
+    hotkey_filter = None
+    if IS_WINDOWS:
+        hotkey_filter = ToggleHotkeyFilter(_toggle_enabled)
+        app.installNativeEventFilter(hotkey_filter)
+        register_toggle_hotkey()
+        app.aboutToQuit.connect(unregister_toggle_hotkey)
+    _refresh_enabled_ui()
 
     sys.exit(app.exec_())
 
