@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================
- FPS 听障辅助音频雷达 2.2.0 — 声源方位箭头版
+ FPS 听障辅助音频雷达 2.2.1 — 声源方位箭头版
 =====================================================================
  功能：捕获系统输出音频（WASAPI 回环），实时分析声源方位，
        在屏幕中央只显示“指向声源方向”的箭头和钟点（1~12点）。
@@ -20,6 +20,9 @@ import math
 import time
 import threading
 import platform
+import os
+import json
+from pathlib import Path
 import numpy as np
 import pyaudiowpatch as pyaudio
 from collections import deque
@@ -34,7 +37,7 @@ from PyQt5.QtGui     import (QPainter, QColor, QPen, QBrush, QFont,
 
 from hrtf_localizer import BinauralLocalizer, azimuth_to_clock, wrap_azimuth
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 # ============================ 点击穿透 (Windows) ============================
 IS_WINDOWS = platform.system() == "Windows"
@@ -140,8 +143,97 @@ CONFIG = {
     "crosshair_style":  "cross",       # cross / dot / off
     "crosshair_size":   10,            # 准星尺寸（像素）
     "crosshair_color":  "#FF5252",     # 准星颜色
+    "center_dot_size":  4.0,           # 中心圆点半径（像素，0=不画）
+    "click_through":    True,          # 鼠标穿透（在托盘切换）
     "device_index":     None,          # None = 自动选择默认回环
 }
+
+# 用于「重启后保留设置」：只保存 CONFIG 中的用户设置，不保存临时开关状态
+CONFIG_DEFAULTS = dict(CONFIG)
+_CONFIG_RANGES = {
+    "sensitivity": (0.5, 2.5),
+    "snr_threshold": (1.0, 5.0),
+    "noise_gate": (0.001, 0.05),
+    "event_lifetime": (0.1, 3.0),
+    "arrow_size": (0.5, 2.5),
+    "crosshair_size": (4, 30),
+    "center_dot_size": (0.0, 16.0),
+}
+
+
+def config_path():
+    """%APPDATA%\\FpsAudioRadar2\\settings.json；可用 FPS_RADAR_CONFIG 覆盖（测试用）。"""
+    override = os.environ.get("FPS_RADAR_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / "FpsAudioRadar2" / "settings.json"
+
+
+def load_config():
+    """启动时读取上次保存的设置；坏文件/缺文件时保留默认值。"""
+    path = config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        print(f"[配置] 未找到设置文件，使用默认值: {path}")
+        return False
+    except Exception as e:
+        print(f"[配置] 读取设置失败，使用默认值: {e}")
+        return False
+    if not isinstance(data, dict):
+        print("[配置] 设置文件格式不对，使用默认值")
+        return False
+    loaded = 0
+    for key, val in data.items():
+        if key not in CONFIG:
+            continue
+        default = CONFIG_DEFAULTS[key]
+        if isinstance(default, bool):
+            if isinstance(val, bool):
+                CONFIG[key] = val
+                loaded += 1
+        elif key in _CONFIG_RANGES:
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                lo, hi = _CONFIG_RANGES[key]
+                if lo <= float(val) <= hi:
+                    CONFIG[key] = (int(val) if isinstance(default, int) else float(val))
+                    loaded += 1
+        elif key == "crosshair_style":
+            if val in CROSSHAIR_NAMES:
+                CONFIG[key] = val
+                loaded += 1
+        elif key == "crosshair_color":
+            if isinstance(val, str) and len(val) == 7 and val.startswith("#"):
+                try:
+                    int(val[1:], 16)
+                    CONFIG[key] = val
+                    loaded += 1
+                except ValueError:
+                    pass
+        elif key == "device_index":
+            if val is None or (isinstance(val, int) and not isinstance(val, bool)):
+                CONFIG[key] = val
+                loaded += 1
+    print(f"[配置] 已加载 {loaded} 项设置: {path}")
+    return True
+
+
+def save_config():
+    """把当前 CONFIG 写入设置文件（原子替换，失败不影响运行）。"""
+    path = config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        data = {key: CONFIG.get(key) for key in CONFIG_DEFAULTS}
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"[配置] 保存失败: {e}")
+        return False
 
 # 低/中/高 一键预设
 PRESETS = {
@@ -630,7 +722,7 @@ class RadarWidget(QWidget):
         self.arrow         = None
         self.lock          = threading.Lock()
         self.opacity       = 0.95
-        self.click_through = True
+        self.click_through = bool(CONFIG.get("click_through", True))
         self.setWindowOpacity(self.opacity)
         self.status_msg    = ""
         self.enabled       = True
@@ -877,15 +969,15 @@ class RadarWidget(QWidget):
         if style == "off":
             return
         size = CONFIG.get("crosshair_size", 10)
+        dot_r = max(0.0, float(CONFIG.get("center_dot_size", 4.0)))
         color = QColor(CONFIG.get("crosshair_color", "#66BB6A"))
         color.setAlpha(230)
 
         if style == "dot":
-            p.setBrush(color)
-            p.setPen(Qt.NoPen)
-            p.drawEllipse(QPointF(cx, cy), size * 0.4, size * 0.4)
+            self._draw_center_dot(p, cx, cy, color,
+                                  max(size * 0.4, dot_r))
         elif style == "cross":
-            gap = size * 0.25
+            gap = max(size * 0.25, (dot_r + 2.0) if dot_r > 0 else 0.0)
             arm = size
             pen = QPen(color, 2)
             p.setPen(pen)
@@ -893,9 +985,33 @@ class RadarWidget(QWidget):
             p.drawLine(QPointF(cx, cy + gap), QPointF(cx, cy + gap + arm))
             p.drawLine(QPointF(cx - gap, cy), QPointF(cx - gap - arm, cy))
             p.drawLine(QPointF(cx + gap, cy), QPointF(cx + gap + arm, cy))
-            p.setBrush(color)
-            p.setPen(Qt.NoPen)
-            p.drawEllipse(QPointF(cx, cy), 1.2, 1.2)
+            if dot_r > 0:
+                self._draw_center_dot(p, cx, cy, color, dot_r)
+
+    def _draw_center_dot(self, p, cx, cy, color, radius):
+        """中心的高可见圆点：柔光 + 黑色描边 + 亮色填充 + 白色高光。"""
+        if radius <= 0:
+            return
+        # 半透明外发光：让高分辨率/复杂背景上也能一眼看到中心
+        glow = QColor(color)
+        glow.setAlpha(74)
+        p.setPen(Qt.NoPen)
+        p.setBrush(glow)
+        p.drawEllipse(QPointF(cx, cy), radius * 1.75, radius * 1.75)
+
+        # 黑色描边 + 亮色主体
+        p.setPen(QPen(QColor(0, 0, 0, 210),
+                      max(1.5, radius * 0.42), Qt.SolidLine))
+        fill = QColor(color)
+        fill.setAlpha(255)
+        p.setBrush(fill)
+        p.drawEllipse(QPointF(cx, cy), radius, radius)
+
+        # 左上角白色高光，让圆点更亮、更醒目
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 175))
+        p.drawEllipse(QPointF(cx - radius * 0.30, cy - radius * 0.30),
+                      radius * 0.30, radius * 0.30)
 
     def _arrow_point(self, cx, cy, ux, uy, vx, vy, local_x, local_y):
         """局部坐标：local_x 沿箭头指向（远离圆心），local_y 为侧向。"""
@@ -1066,6 +1182,7 @@ class SettingsDialog(QDialog):
         ("noise_gate",     "噪声门下限",    0.001, 0.05, 0.001, 4),
         ("event_lifetime", "箭头存活(秒)",  0.1, 3.0, 0.05, 2),
         ("arrow_size",     "箭头大小",      0.5, 2.5, 0.1, 1),
+        ("center_dot_size", "中心圆点(半径px)", 0.0, 16.0, 0.5, 1),
     ]
 
     def __init__(self, parent=None, analyzer=None):
@@ -1159,7 +1276,7 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
 
         hint = QLabel("箭头只表示大致方位（12 个钟点），不表示远近。\n"
-                      "修改后点应用实时生效；切换设备需点应用后重启音频。")
+                      "修改后点应用实时生效并保存；切换设备需点应用后重启音频。")
         hint.setStyleSheet("color:#888; font-size:11px;")
         layout.addWidget(hint)
 
@@ -1210,6 +1327,7 @@ class SettingsDialog(QDialog):
         CONFIG["device_index"] = self.device_combo.currentData()
         for key, *_ in self.FIELDS:
             CONFIG[key] = self.spins[key].value()
+        save_config()
 
     def _apply_and_close(self):
         self._apply()
@@ -1218,6 +1336,7 @@ class SettingsDialog(QDialog):
 
 # ============================ 入口 ============================
 def main():
+    load_config()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     print(f"[版本] FPS 音频雷达 v{APP_VERSION}")
@@ -1257,9 +1376,12 @@ def main():
 
     act_enable.triggered.connect(_set_enabled)
 
-    act_toggle = QAction("切换点击穿透 (当前: 开)", menu)
+    act_toggle = QAction(
+        f"切换点击穿透 (当前: {'开' if radar.click_through else '关'})", menu)
     def _on_toggle():
         on = radar.toggle_click_through()
+        CONFIG["click_through"] = bool(on)
+        save_config()
         act_toggle.setText(f"切换点击穿透 (当前: {'开' if on else '关'})")
     act_toggle.triggered.connect(_on_toggle)
     menu.addAction(act_toggle)
@@ -1277,6 +1399,7 @@ def main():
     def _make_crosshair_switch(key):
         def _switch():
             CONFIG["crosshair_style"] = key
+            save_config()
             radar.update()
             for k, act in crosshair_actions.items():
                 act.setChecked(k == key)
@@ -1292,6 +1415,7 @@ def main():
     act_clock.setChecked(bool(CONFIG.get("show_clock_label", True)))
     def _on_clock_toggle(checked):
         CONFIG["show_clock_label"] = bool(checked)
+        save_config()
         radar.update()
     act_clock.triggered.connect(_on_clock_toggle)
     menu.addAction(act_clock)
@@ -1300,6 +1424,7 @@ def main():
     act_centered.setChecked(bool(CONFIG.get("filter_centered", True)))
     def _on_centered_toggle(checked):
         CONFIG["filter_centered"] = bool(checked)
+        save_config()
     act_centered.triggered.connect(_on_centered_toggle)
     menu.addAction(act_centered)
 
@@ -1307,6 +1432,7 @@ def main():
     act_confidence.setChecked(bool(CONFIG.get("reject_low_confidence", True)))
     def _on_confidence_toggle(checked):
         CONFIG["reject_low_confidence"] = bool(checked)
+        save_config()
     act_confidence.triggered.connect(_on_confidence_toggle)
     menu.addAction(act_confidence)
 

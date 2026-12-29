@@ -1,4 +1,4 @@
-# FPS 听障辅助音频雷达 2.2.0 · 现代 FPS HUD 方位箭头
+# FPS 听障辅助音频雷达 2.2.1 · 现代 FPS HUD 方位箭头
 
 给听障玩家的 FPS 声音方向辅助工具：实时捕获系统输出音频，用透明悬浮层在屏幕中央显示
 指向声源方向的箭头和钟点。**只表示方向，不显示远近。**
@@ -6,6 +6,16 @@
 ![现代 FPS 箭头样式预览](FpsAudioRadar-main/docs/arrow_preview.png)
 
 ![Ctrl+F12 开关提示预览](FpsAudioRadar-main/docs/toggle_toast_preview.png)
+
+![中心圆点预览](FpsAudioRadar-main/docs/center_dot_preview.png)
+
+## 2.2.1 本次更新
+
+- **设置持久化**：托盘菜单、设置对话框里的改动会保存到 `%APPDATA%\FpsAudioRadar2\settings.json`，
+  重启自动恢复（灵敏度、阈值、过滤开关、准星样式/颜色/大小、中心圆点、箭头大小、音频设备、点击穿透等）
+- **中心醒目圆点**：准星中心增加发光 + 黑色描边 + 白色高光的圆点，默认半径 4px（直径约 8px）；
+  设置里新增「中心圆点(半径px)」0~16 可调，0=关闭（十字样式）
+- 坏配置/越界值自动忽略并回退默认；Ctrl+F12 的临时开启/关闭状态不保存，重启默认开启
 
 ## 2.2.0 本次更新
 
