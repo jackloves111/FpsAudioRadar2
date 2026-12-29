@@ -1,4 +1,4 @@
-# FPS 听障辅助音频雷达 2.2.1 · 现代 FPS HUD 方位箭头
+# FPS 听障辅助音频雷达 2.2.2 · 现代 FPS HUD 方位箭头
 
 给听障玩家的 FPS 游戏声音方向辅助工具。实时捕获系统输出音频，分析声源方位，
 在屏幕中央只显示**指向声源方向的箭头 + 钟点文字**。
@@ -13,6 +13,15 @@
 ![Ctrl+F12 开关提示预览](docs/toggle_toast_preview.png)
 
 ![中心圆点预览](docs/center_dot_preview.png)
+
+## 2.2.2 本次更新：单文件 EXE
+
+- 根目录新增 `FPS_Audio_Radar.exe`（约 52 MB，PyInstaller onefile + windowed）：
+  **不需要安装 Python，也不需要 .venv，直接双击即可运行**
+- EXE 内置 PyQt5、NumPy、pyaudiowpatch 与 `data/hrtf` 模板；设置与 Python 版共用
+  `%APPDATA%\FpsAudioRadar2\settings.json`
+- 无控制台窗口时日志写入 `%LOCALAPPDATA%\FpsAudioRadar2\radar.log`
+- 已实测 EXE 启动、WASAPI 回环、HRTF 模板加载、窗口显示与 Ctrl+F12 开关正常
 
 ## 2.2.1 本次更新
 
@@ -54,7 +63,13 @@
 
 ## 运行
 
-### Python 运行（推荐）
+### 直接运行 EXE（推荐）
+
+双击主目录下的 `FPS_Audio_Radar.exe` 即可。它是单个自包含 EXE，
+不需要装 Python 或依赖；设置保存在 `%APPDATA%\FpsAudioRadar2\settings.json`，
+日志在 `%LOCALAPPDATA%\FpsAudioRadar2\radar.log`。
+
+### Python 运行（开发/调试）
 
 1. 安装 [Python 3.9+](https://www.python.org/downloads/)，安装时勾选 **Add Python to PATH**
 2. 安装依赖：`pip install -r requirements.txt`
@@ -63,7 +78,7 @@
 
 ### 自行打包 EXE
 
-双击 `build_exe.bat`，完成后在 `dist\FPS_Audio_Radar.exe`。
+双击 `build_exe.bat`，完成后会生成 `dist\FPS_Audio_Radar.exe` 并复制到上一级主目录（`FPS_Audio_Radar.exe`）。
 打包脚本会把 `data\hrtf` 一起放进 EXE，缺少 HRTF 数据时双声道不会显示箭头。
 
 ## 定位原理
@@ -170,8 +185,8 @@ JASA 97, 3907–3908；MIT Media Lab 公开数据（无使用限制）。
 
 ## 更新日志
 
-见 `CHANGELOG.md`（当前版本 2.2.1：设置持久化、中心圆点；2.2.0：现代 FPS HUD 箭头、
-居中自声过滤、低置信不显示、Ctrl+F12 全局开关与提示）。
+见 `CHANGELOG.md`（当前版本 2.2.2：单文件 EXE；2.2.1：设置持久化、中心圆点；
+2.2.0：现代 FPS HUD 箭头、居中自声过滤、低置信不显示、Ctrl+F12 全局开关与提示）。
 
 ## 响应速度
 

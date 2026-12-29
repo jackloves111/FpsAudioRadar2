@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================
- FPS 听障辅助音频雷达 2.2.1 — 声源方位箭头版
+ FPS 听障辅助音频雷达 2.2.2 — 声源方位箭头版
 =====================================================================
  功能：捕获系统输出音频（WASAPI 回环），实时分析声源方位，
        在屏幕中央只显示“指向声源方向”的箭头和钟点（1~12点）。
@@ -37,7 +37,7 @@ from PyQt5.QtGui     import (QPainter, QColor, QPen, QBrush, QFont,
 
 from hrtf_localizer import BinauralLocalizer, azimuth_to_clock, wrap_azimuth
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 
 # ============================ 点击穿透 (Windows) ============================
 IS_WINDOWS = platform.system() == "Windows"
@@ -234,6 +234,23 @@ def save_config():
     except Exception as e:
         print(f"[配置] 保存失败: {e}")
         return False
+
+
+def ensure_std_streams():
+    """PyInstaller --windowed 下没有控制台（stdout/stderr 为 None），重定向到日志文件。"""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(Path.home())
+        log_dir = Path(base) / "FpsAudioRadar2"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stream = open(log_dir / "radar.log", "a", encoding="utf-8", buffering=1)
+    except Exception:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
 
 # 低/中/高 一键预设
 PRESETS = {
@@ -1336,6 +1353,7 @@ class SettingsDialog(QDialog):
 
 # ============================ 入口 ============================
 def main():
+    ensure_std_streams()
     load_config()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)

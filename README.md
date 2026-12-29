@@ -1,4 +1,4 @@
-# FPS 听障辅助音频雷达 2.2.1 · 现代 FPS HUD 方位箭头
+# FPS 听障辅助音频雷达 2.2.2 · 现代 FPS HUD 方位箭头
 
 给听障玩家的 FPS 声音方向辅助工具：实时捕获系统输出音频，用透明悬浮层在屏幕中央显示
 指向声源方向的箭头和钟点。**只表示方向，不显示远近。**
@@ -8,6 +8,14 @@
 ![Ctrl+F12 开关提示预览](FpsAudioRadar-main/docs/toggle_toast_preview.png)
 
 ![中心圆点预览](FpsAudioRadar-main/docs/center_dot_preview.png)
+
+## 2.2.2 本次更新：单文件 EXE
+
+- **`FPS_Audio_Radar.exe`** 已放在主目录（约 52 MB，PyInstaller onefile + windowed）
+- 单个 EXE 自包含 PyQt5、NumPy、pyaudiowpatch 与 HRTF 模板，**不需要安装 Python 或 .venv**
+- 设置仍保存在 `%APPDATA%\FpsAudioRadar2\settings.json`，与 Python 版共用
+- 无控制台日志写入 `%LOCALAPPDATA%\FpsAudioRadar2\radar.log`
+- 已实测 EXE：WASAPI 回环启动、HRTF 加载、窗口显示、Ctrl+F12 开关均正常
 
 ## 2.2.1 本次更新
 
@@ -45,8 +53,8 @@
 
 ## 快速开始
 
-1. 双击 `启动.bat`（自动使用 `FpsAudioRadar-main\.venv`，无需重装依赖）
-2. 或在 `FpsAudioRadar-main` 中运行 `python fps_audio_radar.py`
+1. **直接双击主目录的 `FPS_Audio_Radar.exe`**（单文件，无需 Python）
+2. 开发/调试：双击 `启动.bat`（自动使用 `FpsAudioRadar-main\.venv`），或在 `FpsAudioRadar-main` 中运行 `python fps_audio_radar.py`
 3. 三角洲内音频建议：输出模式选耳机，HRTF 开启（基于对象的双耳声）
 
 ## 主要限制（请先看）
