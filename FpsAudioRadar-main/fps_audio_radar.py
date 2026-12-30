@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================
- FPS 听障辅助音频雷达 2.2.2 — 声源方位箭头版
+ FPS 听障辅助音频雷达 2.2.3 — 声源方位箭头版
 =====================================================================
  功能：捕获系统输出音频（WASAPI 回环），实时分析声源方位，
        在屏幕中央只显示“指向声源方向”的箭头和钟点（1~12点）。
@@ -30,14 +30,14 @@ from collections import deque
 from PyQt5.QtWidgets import (QApplication, QWidget, QSystemTrayIcon,
                              QMenu, QAction, QStyle, QDialog, QFormLayout,
                              QDoubleSpinBox, QPushButton, QVBoxLayout, QLabel,
-                             QComboBox, QHBoxLayout, QCheckBox)
+                             QComboBox, QHBoxLayout, QCheckBox, QToolButton)
 from PyQt5.QtCore    import Qt, QTimer, QPointF, QRectF, QAbstractNativeEventFilter
 from PyQt5.QtGui     import (QPainter, QColor, QPen, QBrush, QFont,
                              QPolygonF, QLinearGradient, QIcon)
 
 from hrtf_localizer import BinauralLocalizer, azimuth_to_clock, wrap_azimuth
 
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.2.3"
 
 # ============================ 点击穿透 (Windows) ============================
 IS_WINDOWS = platform.system() == "Windows"
@@ -1259,13 +1259,29 @@ class SettingsDialog(QDialog):
         self.confidence_checkbox.setChecked(bool(CONFIG.get("reject_low_confidence", True)))
         form.addRow("", self.confidence_checkbox)
 
-        # 预设按钮
+        # 预设按钮：真正显示当前生效的档位（打开对话框时按参数回显）
+        self.preset_buttons = {}
         preset_row = QHBoxLayout()
         for level in ("低", "中", "高"):
-            btn = QPushButton(f"预设:{level}")
-            btn.clicked.connect(lambda checked, lv=level: self._apply_preset(lv))
+            btn = QPushButton(level)
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setMinimumHeight(30)
+            btn.setStyleSheet(
+                "QPushButton { padding: 5px 16px; }"
+                "QPushButton:checked { background-color: #2E7D32; color: #FFFFFF; "
+                "border: 1.5px solid #81C784; border-radius: 5px; font-weight: bold; }"
+            )
+            btn.clicked.connect(lambda checked=False, lv=level: self._apply_preset(lv))
+            self.preset_buttons[level] = btn
             preset_row.addWidget(btn)
         form.addRow("一键预设:", preset_row)
+
+        self.preset_status = QLabel()
+        self.preset_status.setStyleSheet("font-weight: bold;")
+        form.addRow("当前预设:", self.preset_status)
 
         preset_hint = QLabel(
             "低  →  安静环境，防误触发\n"
@@ -1280,7 +1296,22 @@ class SettingsDialog(QDialog):
         form.addRow("", preset_hint)
         form.addRow(QLabel(""))
 
-        # 数值框
+        # 高级参数：默认折叠，用户一般不需要逐个调整
+        self.advanced_toggle = QToolButton()
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setChecked(False)
+        self.advanced_toggle.setAutoRaise(True)
+        self.advanced_toggle.setArrowType(Qt.RightArrow)
+        self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.advanced_toggle.setText("高级参数（点击展开）")
+        self.advanced_toggle.setStyleSheet(
+            "QToolButton { border: none; padding: 6px 0; color: #7cb342; font-weight: bold; }"
+        )
+        form.addRow(self.advanced_toggle)
+
+        self.advanced_widget = QWidget()
+        advanced_form = QFormLayout(self.advanced_widget)
+        advanced_form.setContentsMargins(14, 0, 0, 0)
         for key, label, lo, hi, step, decimals in self.FIELDS:
             sp = QDoubleSpinBox()
             sp.setRange(lo, hi)
@@ -1288,7 +1319,11 @@ class SettingsDialog(QDialog):
             sp.setDecimals(decimals)
             sp.setValue(CONFIG[key])
             self.spins[key] = sp
-            form.addRow(label + ":", sp)
+            advanced_form.addRow(label + ":", sp)
+            sp.valueChanged.connect(lambda _v: self._sync_preset_state())
+        self.advanced_widget.setVisible(False)
+        form.addRow(self.advanced_widget)
+        self.advanced_toggle.toggled.connect(self._toggle_advanced)
 
         layout.addLayout(form)
 
@@ -1306,6 +1341,30 @@ class SettingsDialog(QDialog):
         layout.addLayout(btn_layout)
 
         self.setLayout(layout)
+        self._sync_preset_state()
+
+    def _toggle_advanced(self, expanded):
+        self.advanced_widget.setVisible(bool(expanded))
+        self.advanced_toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        self.advanced_toggle.setText("高级参数（点击收起）" if expanded else "高级参数（点击展开）")
+        self.adjustSize()
+
+    def _current_preset(self):
+        """按当前灵敏度/阈值/噪声门数值判断生效的预设；不匹配则返回自定义。"""
+        for level, preset in PRESETS.items():
+            if all(abs(self.spins[k].value() - float(v)) < 1e-9
+                   for k, v in preset.items() if k in self.spins):
+                return level
+        return None
+
+    def _sync_preset_state(self):
+        current = self._current_preset()
+        for level, btn in self.preset_buttons.items():
+            btn.setChecked(level == current)
+        if current is None:
+            self.preset_status.setText("自定义（手动参数）")
+        else:
+            self.preset_status.setText(current)
 
     def _populate_devices(self):
         self.device_combo.addItem("自动选择(默认回环)", None)
@@ -1333,6 +1392,7 @@ class SettingsDialog(QDialog):
         for key, val in preset.items():
             if key in self.spins:
                 self.spins[key].setValue(val)
+        self._sync_preset_state()
 
     def _apply(self):
         CONFIG["crosshair_style"] = self.crosshair_combo.currentData()
